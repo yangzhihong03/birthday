@@ -94,6 +94,8 @@ const LAYERS = [
 /* 竖屏时每行的纵向位置（相对视口高度） */
 const PORT_YF = [0.100, 0.222, 0.285, 0.348, 0.411, 0.497];
 const PORT_DIV = 0.170;
+/* 手机竖屏也按横版构图显示（左字右蛋糕），整体缩进 16:9 的画面带里，上下由夜空填满 */
+const WIDE_PORTRAIT = true;
 
 /* ============================================================
    2. WebGL 初始化
@@ -739,6 +741,10 @@ let dprCap = 2;
 let cam = { focal:1, cx:0, cy:0, dist:2.42, px:1 };
 let yawOff = 0, pitchOff = 0, zoomK = 1;
 let glowR = { x:0, y:0 };
+/* 横版构图带（CSS 像素，y 自上而下）；竖屏时 on=true */
+let band = { on:false, y0:0, h:0 };
+let wideLayout = true;
+const DBG_TXT = location.search.indexOf('dbg=1') >= 0;
 const ui = document.getElementById('ui');
 const uctx = ui.getContext('2d');
 let uW = 1, uH = 1;
@@ -760,21 +766,29 @@ function resize(){
   ui.style.width = uW + 'px'; ui.style.height = uH + 'px';
 
   portrait = uH > uW*1.02;
+  wideLayout = !portrait || WIDE_PORTRAIT;
+  band.on = portrait && WIDE_PORTRAIT;
+  if (band.on){
+    band.h = Math.min(uH, uW*9/16);
+    band.y0 = (uH - band.h)*0.5;
+  } else { band.h = uH; band.y0 = 0; }
+
   const W = VW, H = VH;
-  if (portrait){
+  const ky = H/uH;
+  if (wideLayout){
+    cam.focal = W*0.87;
+    cam.cx = W*0.298;
+    cam.cy = (band.y0 + band.h*0.575)*ky;
+  } else {
     cam.focal = W*1.45;
     cam.cx = W*0.5;
     cam.cy = H*0.800;
-  } else {
-    cam.focal = W*0.87;
-    cam.cx = W*0.298;
-    cam.cy = H*0.575;
   }
   cam.dist = 2.42;
   cam.px = Math.min(W, H)/1080;
 
   glowR.x = cam.cx/W;
-  glowR.y = cam.cy/H - 0.04;
+  glowR.y = cam.cy/H - (band.on ? band.h*0.04*ky/H : 0.04);
 
   FW = VW; FH = VH;
   BW = Math.max(1, Math.floor(VW/2)); BH = Math.max(1, Math.floor(VH/2));
@@ -1010,15 +1024,18 @@ function goldGrad(ctx, x0, y0, x1, y1, bright){
 function buildTextCache(){
   textLayers = [];
   const W = uW, H = uH, m = Math.min(W, H);
-  const zoom = portrait ? 1.24 : 1.0;
+  const yb = band.on ? band.y0 : 0, hb = band.on ? band.h : H;
+  const mRef = wideLayout ? (band.on ? band.h : m) : m;
+  /* 手机竖屏：整体仍是横版构图，但字按可用宽度再放大一点，免得小到看不清 */
+  const zoom = wideLayout ? (band.on ? 1.10 : 1.0) : 1.24;
 
   LAYERS.forEach(function(L, idx){
     /* 先按比例算字号，再按可用宽度收缩，保证不出屏 */
-    let size = L.hf*m*zoom;
+    let size = L.hf*mRef*zoom;
     let availW;
-    if (portrait) availW = W*0.90;
+    if (!wideLayout) availW = W*0.90;
     else if (L.align === 'right') availW = W*(L.xf - 0.545);
-    else availW = W*(0.958 - L.xf);
+    else availW = W*((band.on ? 0.978 : 0.958) - L.xf);
     availW = Math.max(availW, W*0.12);
     for (let it = 0; it < 4; it++){
       uctx.font = fontOf(L, size);
@@ -1048,13 +1065,13 @@ function buildTextCache(){
 
     // 位置
     let x, y, align;
-    if (portrait){
+    if (!wideLayout){
       x = W*0.5 - cw/2;
       y = (PORT_YF[idx] || 0.3)*H - ch/2;
       align = 'center';
     } else {
       x = L.xf*W;
-      y = L.yf*H - ch/2;
+      y = yb + L.yf*hb - ch/2;
       align = L.align;
       if (align === 'right') x = L.xf*W - cw + pad*0.0;
       else x = L.xf*W - pad*0.0;
@@ -1082,9 +1099,19 @@ function buildTextCache(){
 
     textLayers.push({ L:L, cv:c, w:cw, h:ch, x:x, y:y, align:align,
                       size:size, font:font, tw:tw, chars:chars, glints:glints, pad:pad });
+    if (DBG_TXT) console.log('TXT', idx, 'size=' + size.toFixed(1), 'tw=' + tw.toFixed(0),
+      'avail=' + availW.toFixed(0), 'x=' + x.toFixed(0), 'y=' + y.toFixed(0), 'cw=' + cw,
+      'font=' + font, '|', L.text);
   });
 
-  dividerY = (portrait ? PORT_DIV : 0.352)*H;
+  dividerY = (wideLayout ? (band.on ? band.y0 : 0) + 0.352*hb : PORT_DIV*H);
+  if (DBG_TXT){
+    const parts = textLayers.map(function(T, i){
+      return i + ':s' + T.size.toFixed(1) + ',w' + T.tw.toFixed(0) + ',x' + T.x.toFixed(0) + ',y' + T.y.toFixed(0);
+    });
+    document.title = 'DBG W=' + W + ' H=' + H + ' band=' + band.on + ' bh=' + band.h.toFixed(0) +
+      ' y0=' + band.y0.toFixed(0) + ' mRef=' + mRef.toFixed(0) + ' | ' + parts.join(' | ');
+  }
 }
 
 function drawSweep(layer, prog, alpha){
@@ -1180,7 +1207,7 @@ function drawOverlay(t, ig, fl, cs){
   const divA = smoothstep(5.35, 6.10, t)*0.9;
   if (divA > 0.01){
     const dotR = Math.max(0.55, Math.min(uW,uH)/1500);
-    if (portrait){
+    if (!wideLayout){
       const x0 = uW*0.28, x1 = uW*0.72;
       for (let i = 0; i < 160; i++){
         const f = i/159;
