@@ -776,8 +776,9 @@ function resize(){
   const W = VW, H = VH;
   const ky = H/uH;
   if (wideLayout){
-    cam.focal = W*0.87;
-    cam.cx = W*0.298;
+    /* 竖屏时蛋糕略放大、左移一点，别让画面中间空一大块 */
+    cam.focal = W*0.87*(band.on ? 1.14 : 1.0);
+    cam.cx = W*(band.on ? 0.268 : 0.298);
     cam.cy = (band.y0 + band.h*0.575)*ky;
   } else {
     cam.focal = W*1.45;
