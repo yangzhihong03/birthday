@@ -1,0 +1,1408 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#01020a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="生日快乐">
+<meta name="format-detection" content="telephone=no">
+<title>Happy Birthday Lily</title>
+<style>
+  html,body{margin:0;height:100%;background:#01020a;overflow:hidden;
+    -webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent;
+    overscroll-behavior:none;touch-action:manipulation}
+  #gl{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+  #gl.drag{cursor:grabbing}
+  #ui{position:fixed;inset:0;width:100%;height:100%;display:block;pointer-events:none}
+  #hint{position:fixed;left:0;right:0;bottom:calc(14px + env(safe-area-inset-bottom));z-index:6;
+    text-align:center;font-size:12px;
+    color:rgba(255,226,170,.30);letter-spacing:2px;pointer-events:none;opacity:0;
+    font-family:"Microsoft YaHei","PingFang SC",sans-serif;transition:opacity 1.4s}
+  #hint.on{opacity:1}
+  #err{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:#f2d9a8;
+    font-size:15px;text-align:center;padding:30px;z-index:20;background:#01020a;line-height:1.8;
+    font-family:"Microsoft YaHei",sans-serif}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="ui"></canvas>
+<div id="hint">拖动旋转 · 滚轮缩放 · 空格重播</div>
+<div id="err"></div>
+
+<script>
+(function(){
+'use strict';
+
+/* ============================================================
+   0. 可调参数：名字 / 年龄 / 落款
+   ============================================================ */
+const CFG = {
+  name    : 'Lily',        // 她的名字
+  ageWord : '二十五',       // 年龄（中文数字，也可写 "25"）
+  from    : 'Leo',         // 落款
+  total   : 14.5           // 一场完整演出的秒数，之后镜头继续慢慢环绕
+};
+
+/* ============================================================
+   1. 数学 / 随机
+   ============================================================ */
+const PI = Math.PI, TAU = PI*2;
+const sat = x => x<0?0:(x>1?1:x);
+const sq  = x => x*x;
+function smoothstep(a,b,x){ const t = sat((x-a)/(b-a)); return t*t*(3-2*t); }
+function bell(x){ return Math.exp(-x*x); }
+function makeRng(seed){
+  let s = seed>>>0;
+  const f = function(){
+    s = (Math.imul(s,1664525) + 1013904223) >>> 0;
+    return (s>>>8) * 5.960464477539063e-8;
+  };
+  f.sig = () => 2*f() - 1;
+  f.phase = () => f()*TAU;
+  f.norm = () => (f.sig() + f.sig() + f.sig())*1.04;
+  return f;
+}
+
+/* 调色 */
+const NIGHT    = [0.005,0.007,0.018];
+const NEBULA   = [0.036,0.028,0.062];
+const DEEPGOLD = [0.560,0.260,0.028];
+const RICHGOLD = [1.040,0.670,0.105];
+const PALEGOLD = [1.060,0.840,0.340];
+const STARWHITE= [0.950,0.980,1.060];
+const WARMWHITE= [1.060,0.950,0.700];
+
+/* 蜡烛位置 */
+const CANDLE_X = [-0.074, 0.074];
+const CANDLE_Z = [ 0.012,-0.012];
+const CANDLE_BASE_Y = 0.275, CANDLE_H = 0.152, CANDLE_R = 0.0158;
+const FLAME_BASE_Y = CANDLE_BASE_Y + CANDLE_H + 0.015;
+
+/* 文本（与 PDF 设计一致的 6 行） */
+const LAYERS = [
+  { text: 'Happy Birthday & ' + CFG.name, en:true,  kind:0, hf:0.092, xf:0.540, yf:0.250, align:'left',  col:0xFFD966, t0:4.70,  t1:6.45  },
+  { text: '亲爱的' + CFG.name,             en:false, kind:1, hf:0.049, xf:0.545, yf:0.422, align:'left',  col:0xFFD25A, t0:6.25,  t1:7.50  },
+  { text: CFG.ageWord + '岁生日快乐！',     en:false, kind:1, hf:0.049, xf:0.545, yf:0.506, align:'left',  col:0xFFDC6E, t0:7.20,  t1:8.55  },
+  { text: '愿你永远被温柔以待，',           en:false, kind:1, hf:0.049, xf:0.545, yf:0.590, align:'left',  col:0xFFD25A, t0:8.25,  t1:9.65  },
+  { text: '每一个愿望都闪闪发光。',         en:false, kind:1, hf:0.049, xf:0.545, yf:0.674, align:'left',  col:0xFFDC6E, t0:9.35,  t1:10.80 },
+  { text: '——爱你的' + CFG.from,           en:false, kind:2, hf:0.051, xf:0.930, yf:0.792, align:'right', col:0xFFE07A, t0:10.65, t1:11.95 }
+];
+
+/* 竖屏时每行的纵向位置（相对视口高度） */
+const PORT_YF = [0.100, 0.222, 0.285, 0.348, 0.411, 0.497];
+const PORT_DIV = 0.170;
+
+/* ============================================================
+   2. WebGL 初始化
+   ============================================================ */
+const cv = document.getElementById('gl');
+const gl = cv.getContext('webgl', {antialias:false, alpha:false, depth:false,
+                                   premultipliedAlpha:false, powerPreference:'high-performance'});
+const errBox = document.getElementById('err');
+function fail(msg){ errBox.style.display='flex'; errBox.innerHTML = msg; throw new Error(msg); }
+if (!gl) fail('这个浏览器不支持 WebGL。<br>请换用 Chrome / Edge / Safari 打开。');
+
+function sh(type, src){
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+    fail('着色器编译失败：<br>' + gl.getShaderInfoLog(s));
+  return s;
+}
+function prog(vs, fs){
+  const p = gl.createProgram();
+  gl.attachShader(p, sh(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS))
+    fail('着色器链接失败：<br>' + gl.getProgramInfoLog(p));
+  p._u = {};
+  return p;
+}
+const U = (p,name) => (name in p._u) ? p._u[name] : (p._u[name] = gl.getUniformLocation(p,name));
+
+/* ============================================================
+   3. 着色器
+   ============================================================ */
+const FS_DOT = `
+precision mediump float;
+varying vec4 vC;
+void main(){
+  vec2 q = gl_PointCoord*2.0 - 1.0;
+  float d2 = dot(q,q);
+  if (d2 > 1.0) discard;
+  float a = 1.0 - d2;
+  gl_FragColor = vec4(vC.rgb * (a*a), 1.0);
+}`;
+
+/* ---- 蛋糕粒子 ---- */
+const VS_CAKE = `
+precision highp float;
+attribute vec3 a_pos, a_start, a_nrm;
+attribute vec4 a_prm;   // size, power, shadeMix, rimAmt
+attribute vec4 a_aux;   // phase, twinkleSpd, seed, order
+attribute float a_part;
+
+uniform float uTime, uU, uSwirl, uPx, uW, uH, uFocal, uDist, uCx, uCy, uIgnAvg;
+uniform vec2 uYaw, uPitch, uIgn, uFlk;
+uniform vec3 uFlame0, uFlame1;
+uniform vec3 uDeep, uRich, uPale, uStar, uWarm;
+varying vec4 vC;
+
+float spark(float a){ float q = 0.5+0.5*cos(a); q*=q; q*=q; return q*q; }
+float sat(float x){ return clamp(x, 0.0, 1.0); }
+float bell(float x){ return exp(-x*x); }
+
+void main(){
+  float phase = a_aux.x, tw = a_aux.y, seed = a_aux.z, order = a_aux.w, part = a_part;
+
+  float enter = clamp(0.62*order + 0.04*sin(phase), 0.0, 1.0);
+  float a  = smoothstep(enter, enter + 0.34, uU);
+  float k  = 1.0 - a;
+  float easeA = a*a*(3.0-2.0*a);
+
+  vec3 tp = a_pos;
+  if (part > 5.5) {
+    float rot = uTime * (a_nrm.z > 0.5 ? -0.34 : 0.28);
+    float cr = cos(rot), sr = sin(rot);
+    tp = vec3(tp.x*cr - tp.z*sr, tp.y, tp.x*sr + tp.z*cr);
+  }
+
+  float sa = k*(2.65 + 1.45*seed) + 0.22*uSwirl*k;
+  float cs = cos(sa), ss = sin(sa);
+  vec2 d = a_start.xz - tp.xz;
+  vec3 w;
+  w.x = tp.x + (d.x*cs - d.y*ss)*k + 0.025*k*cos(phase + uTime*0.85);
+  w.y = tp.y + (a_start.y - tp.y)*k + 0.032*k*sin(phase*1.3 + uTime*0.72);
+  w.z = tp.z + (d.x*ss + d.y*cs)*k + 0.025*k*sin(phase + uTime*0.85);
+
+  float x1 =  w.x*uYaw.x   + w.z*uYaw.y;
+  float z1 = -w.x*uYaw.y   + w.z*uYaw.x;
+  float ry =  w.y*uPitch.x - z1*uPitch.y;
+  float rz =  w.y*uPitch.y + z1*uPitch.x;
+  float dep = uDist - rz;
+  if (dep < 0.25) { gl_Position = vec4(9.0); gl_PointSize = 0.0; vC = vec4(0.0); return; }
+
+  float sc = uFocal/dep;
+  vec2 sp = vec2(uCx + x1*sc, uCy - ry*sc);
+
+  float nx1 =  a_nrm.x*uYaw.x   + a_nrm.z*uYaw.y;
+  float nz1 = -a_nrm.x*uYaw.y   + a_nrm.z*uYaw.x;
+  float nry =  a_nrm.y*uPitch.x - nz1*uPitch.y;
+  float nrz =  a_nrm.y*uPitch.y + nz1*uPitch.x;
+
+  float facing = part > 5.5 ? (0.65 + 0.35*sat(rz*1.5 + 0.5))
+                            : (0.30 + 0.70*smoothstep(-0.40, 0.55, nrz));
+  float fres  = (part >= 1.0 && part <= 5.5) ? pow(1.0 - abs(nrz), 2.3) : 0.0;
+  float keyLit = 0.65 + 0.35*sat(-0.35*nx1 + 0.65*nry + 0.68*nrz);
+
+  float cg = 0.0;
+  if (uIgnAvg > 0.01 && part >= 1.0 && part <= 5.5 && a > 0.5) {
+    for (int c = 0; c < 2; c++) {
+      vec3 F = (c == 0) ? uFlame0 : uFlame1;
+      vec3 L = F - w;
+      float d2 = dot(L,L) + 0.018;
+      float up = sat(0.35 + 0.65*(a_nrm.y*(L.y/sqrt(d2))));
+      cg += (0.022/d2)*up*((c == 0) ? uIgn.x*uFlk.x : uIgn.y*uFlk.y);
+    }
+    cg = min(0.85, cg);
+  }
+
+  float flick = spark(phase + uTime*tw);
+  float glint = pow(seed, 8.0);
+
+  vec3 goldBody = mix(uDeep, uRich, sat(a_prm.z*(0.45 + 0.55*facing)*keyLit));
+  vec3 goldTone = mix(goldBody, uPale, sat(a_prm.w*0.50 + fres*0.46 + 0.30*flick));
+  goldTone = mix(goldTone, vec3(1.06,0.80,0.22), cg*0.58);
+
+  vec3 col = mix(uStar, goldTone, smoothstep(0.32, 0.94, easeA));
+  float arrive = bell((a - 0.86)/0.12) * (1.0 - smoothstep(0.95, 1.0, uU));
+  col = mix(col, uWarm, sat(0.36*glint + 0.36*arrive));
+
+  float depthFade = sat(sc/(uW*0.35));
+  bool hero = mod(floor(seed*100000.0), 11.0) < 0.5;
+  float sBase = hero ? (0.34 + 0.48*flick + 0.52*glint) : (0.075 + 0.11*flick);
+  if (part > 5.5) sBase *= 0.45;
+  if (a < 0.18 && !hero && mod(floor(seed*10000.0), 4.0) > 0.5) sBase *= smoothstep(0.0, 0.18, a);
+
+  float cPower = a_prm.y*facing*keyLit*(0.58 + 0.42*seed + 0.72*flick + 0.65*glint)
+               * (1.0 + 0.45*fres + 0.58*cg);
+  float m = mix(sBase, cPower, easeA) * (1.0 + 0.50*arrive) * (0.72 + 0.28*depthFade);
+
+  float r = uPx*a_prm.x*(0.88 + 0.36*seed + 0.95*glint + 0.38*flick)
+          * mix(hero ? 1.38 : 0.95, 1.0, easeA) * (0.80 + 0.20*depthFade);
+
+  if (m <= 0.0006) { gl_Position = vec4(9.0); gl_PointSize = 0.0; vC = vec4(0.0); return; }
+
+  gl_Position = vec4(sp.x/uW*2.0 - 1.0, 1.0 - sp.y/uH*2.0, 0.0, 1.0);
+  gl_PointSize = clamp(2.0*r, 1.0, 96.0);
+  vC = vec4(col*m, m);
+}`;
+
+/* ---- 星空 ---- */
+const VS_SKY = `
+precision highp float;
+attribute vec3 a_pos;
+attribute vec4 a_col;    // rgb, size
+attribute vec4 a_aux;    // phase, speed, bright, hero
+uniform float uTime, uPx, uW, uH, uYawS, uYawC, uPitchS, uPitchC;
+varying vec4 vC;
+float spark(float a){ float q = 0.5+0.5*cos(a); q*=q; q*=q; return q*q; }
+void main(){
+  float ph = a_aux.x, spd = a_aux.y, br = a_aux.z, hero = a_aux.w;
+  float x1 =  a_pos.x*uYawC + a_pos.z*uYawS;
+  float z1 = -a_pos.x*uYawS + a_pos.z*uYawC;
+  float ry =  a_pos.y*uPitchC - z1*uPitchS;
+  float rz =  a_pos.y*uPitchS + z1*uPitchC;
+  if (rz < -0.5) { gl_Position = vec4(9.0); gl_PointSize = 0.0; vC = vec4(0.0); return; }
+  float d = 4.2 + rz;
+  float sc = (uW*0.68)/d;
+  vec2 sp = vec2(uW*0.5 + x1*sc, uH*0.5 - ry*sc);
+  float tw = 0.52 + 0.48*spark(ph + uTime*spd);
+  float m = br*tw;
+  float r = uPx*a_col.w*(0.85 + 0.28*tw);
+  gl_Position = vec4(sp.x/uW*2.0 - 1.0, 1.0 - sp.y/uH*2.0, 0.0, 1.0);
+  gl_PointSize = clamp(2.0*r, 1.0, 22.0);
+  vC = vec4(a_col.rgb*m, m);
+}`;
+
+/* ---- 火焰 / 浮尘 ---- */
+const VS_WORLD = `
+precision highp float;
+attribute vec4 a_a;
+attribute vec3 a_b;
+attribute float a_kind;
+
+uniform float uTime, uU, uPx, uW, uH, uFocal, uDist, uCx, uCy, uMoteGate;
+uniform vec2 uYaw, uPitch, uIgn, uFlk;
+uniform vec3 uStar, uPale;
+varying vec4 vC;
+
+float sat(float x){ return clamp(x, 0.0, 1.0); }
+
+vec3 project(vec3 w, out float sc){
+  float x1 =  w.x*uYaw.x   + w.z*uYaw.y;
+  float z1 = -w.x*uYaw.y   + w.z*uYaw.x;
+  float ry =  w.y*uPitch.x - z1*uPitch.y;
+  float rz =  w.y*uPitch.y + z1*uPitch.x;
+  float dep = uDist - rz;
+  sc = uFocal/max(dep, 0.25);
+  return vec3(uCx + x1*sc, uCy - ry*sc, dep);
+}
+
+void main(){
+  vec3 w; float r; vec3 col; float m;
+
+  if (a_kind < 0.5) {
+    float h = a_a.x, rad = a_a.y, ang = a_a.z, phase = a_a.w;
+    float speed = a_b.x, seed = a_b.y, c = a_b.z;
+    float ign = (c < 0.5) ? uIgn.x : uIgn.y;
+    float flk = (c < 0.5) ? uFlk.x : uFlk.y;
+    if (ign <= 0.005) { gl_Position = vec4(9.0); gl_PointSize = 0.0; vC = vec4(0.0); return; }
+
+    float flameH = 0.092*ign*(0.94 + 0.08*flk);
+    float maxR = 0.0235*ign*pow(sin(3.14159265*pow(h,0.70)), 0.82)*(1.0 - 0.26*h);
+    float swayX = (0.0075*sin(uTime*4.2 + c*2.1 - h*2.8) + 0.0032*sin(uTime*9.4 + c*0.9 - h*4.5))*h*h;
+    float swayZ = 0.0045*cos(uTime*5.1 + c*1.7 - h*2.4)*h*h;
+    float rr = maxR*rad;
+    float aa = ang + uTime*(1.8 + 1.5*seed);
+    float bx = (c < 0.5) ? -0.074 : 0.074;
+    float bz = (c < 0.5) ?  0.012 : -0.012;
+    w = vec3(bx + swayX + rr*cos(aa), 0.442 + h*flameH, bz + swayZ + rr*sin(aa));
+
+    float core = sqrt(rad*rad*1.3225 + (h - 0.30)*(h - 0.30)*2.1025);
+    vec3 fCol = core < 0.48
+      ? mix(vec3(1.12,1.04,0.78), vec3(1.06,0.82,0.22), core/0.48)
+      : mix(vec3(1.06,0.82,0.22), vec3(0.98,0.54,0.09), sat((core-0.48)/0.65));
+    float tw = 0.72 + 0.28*sin(phase + uTime*speed);
+    m = (0.14 + 0.28*exp(-2.6*core*core))*ign*flk*tw;
+    r = uPx*(1.15 + 1.35*(1.0 - h*0.5)*(0.5 + 0.5*seed));
+    col = fCol;
+
+  } else {
+    float baseAng = a_a.x, radius = a_a.y, y0 = a_a.z, phase = a_a.w;
+    float rise = a_b.x, seed = a_b.y, size = a_b.z;
+    float y = -0.45 + fract((y0 + 0.45 + uTime*rise)/1.15)*1.15;
+    float ang = baseAng + uTime*(0.14 + 0.10*seed);
+    float rad = radius + 0.025*sin(uTime*0.9 + phase);
+    w = vec3(rad*cos(ang), y, rad*sin(ang));
+
+    float edge = smoothstep(-0.45,-0.25,y)*smoothstep(0.70,0.45,y);
+    float q = 0.5 + 0.5*cos(phase + uTime*(1.4 + 1.8*seed));
+    q*=q; q*=q; q*=q;
+    float tw = 0.35 + 0.65*q;
+    col = mix(uStar, uPale, smoothstep(0.2, 0.85, uU));
+    m = (0.08 + 0.22*tw)*edge*uMoteGate;
+    r = uPx*size*(0.8 + 0.4*tw);
+  }
+
+  float sc;
+  vec3 sp = project(w, sc);
+  if (sp.z < 0.25) { gl_Position = vec4(9.0); gl_PointSize = 0.0; vC = vec4(0.0); return; }
+  gl_Position = vec4(sp.x/uW*2.0 - 1.0, 1.0 - sp.y/uH*2.0, 0.0, 1.0);
+  gl_PointSize = clamp(2.0*r, 1.0, 34.0);
+  vC = vec4(col*m, m);
+}`;
+
+/* ---- 全屏三角形 ---- */
+const VS_QUAD = `
+precision highp float;
+attribute vec2 a_p;
+varying vec2 vUV;
+void main(){ vUV = a_p*0.5 + 0.5; gl_Position = vec4(a_p, 0.0, 1.0); }`;
+
+/* ---- 亮部提取 ---- */
+const FS_BRIGHT = `
+precision mediump float;
+varying vec2 vUV;
+uniform sampler2D uTex;
+void main(){
+  vec3 c = texture2D(uTex, vUV).rgb;
+  float b = max(c.r, max(c.g, c.b));
+  float k = 1.0 - 0.72/(b + 0.72 + 0.0001);
+  float cap = 1.0/(1.0 + max(0.0, b - 1.5)*0.55);
+  gl_FragColor = vec4(c*(k*cap), 1.0);
+}`;
+
+/* ---- 高斯模糊 ---- */
+const FS_BLUR = `
+precision mediump float;
+varying vec2 vUV;
+uniform sampler2D uTex;
+uniform vec2 uDir;
+void main(){
+  vec3 c = texture2D(uTex, vUV).rgb*0.227027;
+  c += (texture2D(uTex, vUV + uDir*1.3846).rgb + texture2D(uTex, vUV - uDir*1.3846).rgb)*0.3162162;
+  c += (texture2D(uTex, vUV + uDir*3.2307).rgb + texture2D(uTex, vUV - uDir*3.2307).rgb)*0.0702703;
+  gl_FragColor = vec4(c, 1.0);
+}`;
+
+/* ---- 合成 ---- */
+const FS_COMP = `
+precision highp float;
+varying vec2 vUV;
+uniform sampler2D uScene, uBloom;
+uniform vec2 uGlow;
+uniform float uU, uIgnAvg, uAspect;
+uniform vec3 uNight, uNeb, uBloomTint;
+uniform float uBloomAmt;
+
+vec3 tonemapGold(vec3 c){
+  float v = max(c.r, max(c.g, c.b));
+  float mx = v < 0.65 ? 1.035*v : 0.67275 + 0.327*(1.0 - exp(-3.05*(v - 0.65)));
+  float de = smoothstep(0.85, 2.25, v);
+  float sb = 1.0 + 0.05*smoothstep(0.08, 0.60, v);
+  vec3 ch = c*(mx/(v + 0.00001));
+  return mix(vec3(mx), ch, (1.0 - de)*sb);
+}
+
+void main(){
+  vec3 pts = texture2D(uScene, vUV).rgb;
+  vec3 bloom = texture2D(uBloom, vUV).rgb;
+
+  vec2 g = (vUV - uGlow);
+  float r2 = (g.x/0.34)*(g.x/0.34) + (g.y/0.46)*(g.y/0.46);
+  vec3 rowBase = uNight + vec3(0.002,0.003,0.009)*exp(-pow((vUV.y - 0.55)*2.2, 2.0));
+  float warmAura = 0.35 + 0.65*uU;
+  float lift = uIgnAvg*0.45;
+  vec3 bg = rowBase + uNeb*(0.28*exp(-2.6*r2)*warmAura)
+          + vec3(0.036,0.022,0.007)*(exp(-5.0*r2)*(0.22*uU + lift));
+
+  vec3 c = bg + pts + bloom*uBloomAmt;
+  c = tonemapGold(c);
+
+  vec2 d = vUV*2.0 - 1.0;
+  float vig = 1.0 - 0.16*pow(dot(d,d)*0.55, 1.4);
+  c *= vig;
+
+  float n = fract(sin(dot(vUV, vec2(12.9898,78.233)))*43758.5453);
+  c += (n - 0.5)*0.010;
+  gl_FragColor = vec4(c, 1.0);
+}`;
+
+const P_CAKE   = prog(VS_CAKE, FS_DOT);
+const P_SKY    = prog(VS_SKY,  FS_DOT);
+const P_WORLD  = prog(VS_WORLD, FS_DOT);
+const P_BRIGHT = prog(VS_QUAD, FS_BRIGHT);
+const P_BLUR   = prog(VS_QUAD, FS_BLUR);
+const P_COMP   = prog(VS_QUAD, FS_COMP);
+
+/* 全屏三角形 */
+const quadBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+
+/* ============================================================
+   4. 构建粒子
+   ============================================================ */
+const IS_MOBILE = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+                  Math.min(screen.width, screen.height) < 500;
+const SCALE = IS_MOBILE ? 0.42 : 1.0;
+
+const N_PLATTER = Math.round(42000*SCALE);
+const N_T1 = Math.round(130000*SCALE), N_T2 = Math.round(92000*SCALE), N_T3 = Math.round(70000*SCALE);
+const N_CAND = Math.round(7000*SCALE)*2;
+const N_RIBBON = Math.round(24000*SCALE);
+const N_CAKE = N_PLATTER + N_T1 + N_T2 + N_T3 + N_CAND + N_RIBBON;
+
+const cakeData = new Float32Array(N_CAKE*18);
+let ci = 0;
+const R = makeRng(20250525);
+
+function addP(x, y, z, nx, ny, nz, part, order, size, power, shadeMix, rimAmt){
+  const nl = Math.sqrt(nx*nx + ny*ny + nz*nz) || 1e-6;
+  // 散射起点
+  const ang = R.phase();
+  const rad = 0.35 + 1.35*Math.pow(R(), 0.65);
+  const ySpread = (R() - 0.5)*1.65 + 0.15*Math.sin(ang*2);
+  const sx = Math.cos(ang)*rad + x*0.25 + R.norm()*0.12;
+  const sy = ySpread + y*0.25;
+  const sz = Math.sin(ang)*rad*0.85 + z*0.25 + R.norm()*0.12;
+  const phase = R.phase(), twSpd = 1.65 + 2.85*R(), seed = R();
+
+  const o = ci*18;
+  cakeData[o+0] = x; cakeData[o+1] = y; cakeData[o+2] = z;
+  cakeData[o+3] = sx; cakeData[o+4] = sy; cakeData[o+5] = sz;
+  cakeData[o+6] = nx/nl; cakeData[o+7] = ny/nl; cakeData[o+8] = nz/nl;
+  cakeData[o+9] = size; cakeData[o+10] = power; cakeData[o+11] = shadeMix; cakeData[o+12] = rimAmt;
+  cakeData[o+13] = phase; cakeData[o+14] = twSpd; cakeData[o+15] = seed; cakeData[o+16] = order;
+  cakeData[o+17] = part;
+  ci++;
+}
+
+/* ---- 托盘 ---- */
+for (let i = 0; i < N_PLATTER; i++){
+  const u = R(), th = R.phase(), cs = Math.cos(th), sn = Math.sin(th);
+  if (u < 0.58){
+    const f = Math.sqrt(R()), rad = 0.425*f, rimEdge = Math.pow(f, 9);
+    const y = -0.345 - 0.012*rimEdge + R.norm()*0.0012;
+    const ringPattern = Math.pow(0.5 + 0.5*Math.cos(rad*120), 4);
+    addP(rad*cs, y, rad*sn, 0.1*cs, 0.99, 0.1*sn, 0,
+      0.02 + 0.14*f, 0.88 + 0.45*rimEdge,
+      0.065 + 0.19*rimEdge + 0.045*ringPattern, 0.45 + 0.45*rimEdge, 0.72*rimEdge);
+  } else if (u < 0.78){
+    const h = R(), y = -0.352 - 0.095*h;
+    const rad = (0.115 + (0.215-0.115)*Math.pow(h, 1.5)) + 0.035*Math.exp(-sq(h/0.18));
+    const rim = Math.pow(h, 5) + Math.pow(1-h, 5);
+    addP(rad*cs, y, rad*sn, cs, 0, sn, 0,
+      0.01 + 0.12*(1-h), 0.85 + 0.35*R(), 0.085 + 0.09*rim, 0.35 + 0.4*rim, 0.32*rim);
+  } else {
+    const ringId = i % 2;
+    const rad = (ringId ? 0.545 : 0.478) + R.norm()*0.0042;
+    const y = -0.355 - 0.010*ringId + 0.004*Math.sin(th*3) + R.norm()*0.0018;
+    const dash = 0.45 + 0.55*Math.pow(0.5 + 0.5*Math.cos(th*(ringId ? 18 : 12)), 2);
+    addP(rad*cs, y, rad*sn, 0, 1, 0, 0,
+      0.12 + 0.22*((th/TAU) % 1), 0.78 + 0.40*R(), (ringId ? 0.09 : 0.13)*dash, 0.65, 0.45);
+  }
+}
+
+/* ---- 三层蛋糕 ---- */
+function buildTier(part, Rr, y0, y1, innerTopR, nBeads, nSwags, count, orderBase, orderSpan){
+  const Ht = y1 - y0;
+  for (let i = 0; i < count; i++){
+    const u = R(), th = R.phase(), cs = Math.cos(th), sn = Math.sin(th);
+    if (u < 0.50){
+      const h = R(), y = y0 + h*Ht;
+      const diamond = Math.pow(sat(0.5 + 0.5*Math.sin(nSwags*th + h*11.5)*Math.sin(nSwags*th - h*11.5)), 4);
+      const rad = Rr + 0.0028*diamond + R.norm()*0.0014;
+      const shade = 0.25 + 0.58*h + 0.22*diamond;
+      const rim = 0.14*diamond + 0.24*Math.pow(h,5) + 0.18*Math.pow(1-h,6);
+      const pwr = 0.128 + 0.100*diamond + 0.062*h;
+      const ord = orderBase + orderSpan*(0.10 + 0.72*h + 0.10*((th/TAU) % 1));
+      addP(rad*cs, y, rad*sn, cs, 0.12*(h-0.5), sn, part, ord, 0.92 + 0.45*R(), pwr, shade, rim);
+    } else if (u < 0.66){
+      const f = Math.sqrt(R());
+      const rad = innerTopR*0.92 + (Rr*0.995 - innerTopR*0.92)*f;
+      const swirl = 0.5 + 0.5*Math.cos(rad*165 + th*2);
+      const y = y1 + 0.0018*swirl + R.norm()*0.0012;
+      const edgeRim = Math.pow(f, 6);
+      const shade = 0.48 + 0.38*swirl + 0.18*edgeRim;
+      const rim = 0.12*swirl + 0.48*edgeRim;
+      const pwr = 0.095 + 0.075*swirl + 0.09*edgeRim;
+      addP(rad*cs, y, rad*sn, 0.15*cs, 0.98, 0.15*sn, part,
+        orderBase + orderSpan*(0.68 + 0.26*f), 0.90 + 0.42*R(), pwr, shade, rim);
+    } else if (u < 0.80){
+      const topRim = R() < 0.56;
+      const beadIdx = Math.min(nBeads-1, Math.floor(R()*nBeads));
+      const bAng = (beadIdx + 0.5)*TAU/nBeads;
+      const beadR = (Rr*TAU/nBeads)*0.36;
+      const phi = Math.acos(1 - 2*R()), lam = R.phase();
+      const sxx = Math.sin(phi)*Math.cos(lam), syy = Math.cos(phi), szz = Math.sin(phi)*Math.sin(lam);
+      const ringR = Rr + (topRim ? 0.003 : 0.007);
+      const ringY = topRim ? (y1 + 0.002) : (y0 + beadR*0.72);
+      const x = ringR*Math.cos(bAng) + sxx*beadR;
+      const y = ringY + syy*beadR*0.88;
+      const z = ringR*Math.sin(bAng) + szz*beadR;
+      const ord = orderBase + orderSpan*(topRim ? 0.84 : 0.12) + 0.08*(beadIdx/nBeads);
+      addP(x, y, z, sxx*0.6 + Math.cos(bAng)*0.4, syy*0.7 + 0.2, szz*0.6 + Math.sin(bAng)*0.4, part,
+        ord, 0.96 + 0.42*R(), 0.21 + 0.12*Math.max(0, syy), 0.78, 0.55 + 0.35*Math.max(0, syy));
+    } else if (R() < 0.58){
+      const f = (th*nSwags/TAU) % 1;
+      const arch = 4*f*(1-f);
+      const yCenter = y1 - Ht*(0.14 + 0.36*arch);
+      const tubeAng = R.phase(), tubeR = 0.0068*(0.75 + 0.35*arch);
+      const rad = Rr + 0.0065 + tubeR*Math.cos(tubeAng);
+      const jewel = Math.pow(1 - arch, 6);
+      addP(rad*cs, yCenter + tubeR*Math.sin(tubeAng), rad*sn, cs, 0.35*Math.sin(tubeAng), sn, part,
+        orderBase + orderSpan*(0.55 + 0.35*(1-arch)),
+        0.95 + 0.45*jewel, 0.18 + 0.22*jewel, 0.82, 0.45 + 0.50*jewel);
+    } else {
+      const nDrips = nSwags*2;
+      const dIdx = Math.floor(R()*nDrips);
+      const dAng = (dIdx + 0.5 + 0.18*Math.sin(dIdx*3.7))*TAU/nDrips;
+      const dripLen = Ht*(0.20 + 0.24*(0.5 + 0.5*Math.sin(dIdx*5.3 + part)));
+      const f = R();
+      const width = 0.011 - 0.0045*f + 0.0045*Math.exp(-sq((f-0.92)/0.11));
+      const ang = dAng + (R()-0.5)*2*(width/Rr);
+      const rad = Rr + 0.0045 + 0.0025*Math.sin(PI*f);
+      const tip = Math.pow(f, 4);
+      addP(rad*Math.cos(ang), y1 - f*dripLen, rad*Math.sin(ang), Math.cos(ang), 0.15, Math.sin(ang), part,
+        orderBase + orderSpan*(0.72 + 0.22*f), 0.92 + 0.38*tip,
+        0.16 + 0.14*tip, 0.85, 0.38 + 0.42*tip);
+    }
+  }
+}
+buildTier(1, 0.348, -0.340, -0.105, 0.242, 34, 12, N_T1, 0.10, 0.30);
+buildTier(2, 0.252, -0.105,  0.095, 0.160, 26, 10, N_T2, 0.36, 0.28);
+buildTier(3, 0.168,  0.095,  0.275, 0.000, 20,  8, N_T3, 0.60, 0.26);
+
+/* ---- 两根蜡烛 ---- */
+const N_PER_CAND = Math.round(N_CAND/2);
+for (let c = 0; c < 2; c++){
+  for (let i = 0; i < N_PER_CAND; i++){
+    const h = R(), th = R.phase(), cs = Math.cos(th), sn = Math.sin(th);
+    if (i < Math.round(350*SCALE)){
+      const wh = R();
+      addP(CANDLE_X[c] + R.norm()*0.0012, CANDLE_BASE_Y + CANDLE_H + wh*0.017,
+           CANDLE_Z[c] + R.norm()*0.0012, 0, 1, 0, 4 + c,
+           0.94 + 0.05*wh, 0.72, 0.24, 0.55, 0.25);
+    } else {
+      const y = CANDLE_BASE_Y + h*CANDLE_H;
+      const stripe = Math.pow(0.5 + 0.5*Math.cos(th*2 - h*19), 5);
+      const rad = CANDLE_R*(1 - 0.06*h) + 0.0008*stripe + R.norm()*0.0006;
+      addP(CANDLE_X[c] + rad*cs, y, CANDLE_Z[c] + rad*sn, cs, 0.08, sn, 4 + c,
+        0.80 + 0.18*h, 0.82 + 0.34*R(),
+        0.16 + 0.17*stripe + 0.09*Math.pow(h,4), 0.72 + 0.28*stripe,
+        0.35 + 0.55*stripe + 0.20*Math.pow(h,4));
+    }
+  }
+}
+
+/* ---- 两条倾斜星尘带 ---- */
+for (let i = 0; i < N_RIBBON; i++){
+  const ribbon = i % 2;
+  const th = R.phase(), spread = R.norm();
+  const rad = (ribbon === 0 ? 0.465 : 0.395) + spread*0.011;
+  const yFlat = (ribbon === 0 ? -0.04 : 0.12) + 0.060*Math.sin(th + ribbon*1.4) + R.norm()*0.007;
+  const tilt = ribbon === 0 ? 0.30 : -0.24;
+  const x0 = rad*Math.cos(th), z0 = rad*Math.sin(th);
+  const ty = yFlat*Math.cos(tilt) - z0*Math.sin(tilt) + (ribbon === 0 ? -0.03 : 0.08);
+  const tz2 = yFlat*Math.sin(tilt) + z0*Math.cos(tilt);
+  addP(x0, ty, tz2, th, tilt, ribbon, 6,
+    0.42 + 0.48*R(), 0.72 + 0.35*R(), 0.115 + 0.145*Math.exp(-sq(spread)), 0.76, 0.42*R());
+}
+
+/* ---- 星空 ---- */
+const N_STAR1 = Math.round(4600*SCALE), N_STAR2 = Math.round(2200*SCALE);
+const N_STAR = N_STAR1 + N_STAR2;
+const skyData = new Float32Array(N_STAR*11);
+let si = 0;
+function addStar(x,y,z, r,g,b, size, phase, speed, bright, hero){
+  const o = si*11;
+  skyData[o+0]=x; skyData[o+1]=y; skyData[o+2]=z;
+  skyData[o+3]=r; skyData[o+4]=g; skyData[o+5]=b;
+  skyData[o+6]=size; skyData[o+7]=phase; skyData[o+8]=speed; skyData[o+9]=bright; skyData[o+10]=hero;
+  si++;
+}
+for (let i = 0; i < N_STAR1; i++){
+  const u = R()*2 - 1, th = R.phase();
+  const sxy = Math.sqrt(Math.max(0, 1 - u*u));
+  const dist = 3.6 + 6.5*R(), mag = Math.pow(R(), 2.4);
+  const hero = i < Math.round(130*SCALE);
+  const size = hero ? (1.65 + 1.50*R()) : (0.78 + 1.45*mag);
+  const bright = hero ? (0.78 + 0.58*R()) : (0.20 + 0.66*mag);
+  const temp = R();
+  const col = temp < 0.36 ? [0.76,0.87,1.06] : temp < 0.74 ? [1.00,0.99,1.00] : [1.04,0.86,0.50];
+  addStar(dist*sxy*Math.cos(th), dist*u, dist*sxy*Math.sin(th),
+          col[0],col[1],col[2], size, R.phase(), 0.7 + 2.3*R(), bright, hero ? 1 : 0);
+}
+for (let i = 0; i < N_STAR2; i++){
+  const th = R.phase();
+  const lat = 0.26*Math.sin(th + 0.55) + R.norm()*0.16;
+  const dist = 4.4 + 4.5*R();
+  const k = R();
+  const col = [0.66 + (1.02-0.66)*k, 0.77 + (0.85-0.77)*k, 1.00 + (0.50-1.00)*k];
+  addStar(dist*Math.cos(lat)*Math.cos(th), dist*Math.sin(lat), dist*Math.cos(lat)*Math.sin(th),
+          col[0],col[1],col[2], 0.56 + 0.82*R(), R.phase(), 0.4 + 1.2*R(),
+          0.055 + 0.14*Math.pow(R(), 1.8), 0);
+}
+
+/* ---- 火焰 + 浮尘 ---- */
+const N_FLAME = Math.round(3200*SCALE)*2, N_MOTE = Math.round(2200*SCALE);
+const worldData = new Float32Array((N_FLAME + N_MOTE)*8);
+let wi = 0;
+function addW(a0,a1,a2,a3, b0,b1,b2, kind){
+  const o = wi*8;
+  worldData[o+0]=a0; worldData[o+1]=a1; worldData[o+2]=a2; worldData[o+3]=a3;
+  worldData[o+4]=b0; worldData[o+5]=b1; worldData[o+6]=b2; worldData[o+7]=kind;
+  wi++;
+}
+for (let c = 0; c < 2; c++){
+  for (let i = 0; i < N_FLAME/2; i++){
+    addW(Math.pow(R(), 0.92), Math.sqrt(R()), R.phase(), R.phase(),
+         3.5 + 5.0*R(), R(), c, 0);
+  }
+}
+for (let i = 0; i < N_MOTE; i++){
+  addW(R.phase(), 0.14 + 0.52*Math.pow(R(), 0.75), -0.45 + 1.15*R(), R.phase(),
+       0.035 + 0.065*R(), R(), 0.65 + 0.95*Math.pow(R(), 2), 1);
+}
+
+/* ============================================================
+   5. 缓冲与属性
+   ============================================================ */
+function makeBuf(data){
+  const b = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  return b;
+}
+const cakeBuf = makeBuf(cakeData);
+const skyBuf  = makeBuf(skyData);
+const worldBuf= makeBuf(worldData);
+
+function attr(p, name, size, stride, offset){
+  const loc = gl.getAttribLocation(p, name);
+  if (loc < 0) return;
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride*4, offset*4);
+}
+
+/* ============================================================
+   6. FBO（场景 + 辉光）
+   ============================================================ */
+let fboScene = null, texScene = null, fboBright = null, texBright = null;
+let fboBlurA = null, texBlurA = null, fboBlurB = null, texBlurB = null;
+let BW = 1, BH = 1, FW = 1, FH = 1;
+
+/* 有半浮点就上 HDR，否则退回 8bit */
+const extHalf = gl.getExtension('OES_texture_half_float');
+const extHalfLin = gl.getExtension('OES_texture_half_float_linear');
+const extCBH = gl.getExtension('EXT_color_buffer_half_float');
+let HDR = !!(extHalf && extCBH);
+const TEX_TYPE = () => (HDR ? extHalf.HALF_FLOAT_OES : gl.UNSIGNED_BYTE);
+const TEX_FILTER = () => (HDR && !extHalfLin ? gl.NEAREST : gl.LINEAR);
+
+function makeTex(w, h){
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, TEX_TYPE(), null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, TEX_FILTER());
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, TEX_FILTER());
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+function makeFBO(w, h){
+  const t = makeTex(w, h);
+  const f = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return { fbo:f, tex:t, ok };
+}
+function dropFBOs(){
+  [fboScene, fboBright, fboBlurA, fboBlurB].forEach(f => f && gl.deleteFramebuffer(f));
+  [texScene, texBright, texBlurA, texBlurB].forEach(t => t && gl.deleteTexture(t));
+  fboScene = fboBright = fboBlurA = fboBlurB = null;
+  texScene = texBright = texBlurA = texBlurB = null;
+}
+
+function blurPass(srcTex, dstFbo, dx, dy){
+  gl.bindFramebuffer(gl.FRAMEBUFFER, dstFbo);
+  gl.viewport(0, 0, BW, BH);
+  gl.bindTexture(gl.TEXTURE_2D, srcTex);
+  gl.uniform2f(U(P_BLUR,'uDir'), dx/BW, dy/BH);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+/* ============================================================
+   7. 相机与布局
+   ============================================================ */
+let DPR = 1, VW = 1, VH = 1, portrait = false;
+/* 自适应清晰度：手机跑不动就逐级降采样，保证画面是顺的而不是卡的 */
+let dprCap = 2;
+let cam = { focal:1, cx:0, cy:0, dist:2.42, px:1 };
+let yawOff = 0, pitchOff = 0, zoomK = 1;
+let glowR = { x:0, y:0 };
+const ui = document.getElementById('ui');
+const uctx = ui.getContext('2d');
+let uW = 1, uH = 1;
+
+function resize(){
+  DPR = Math.min(window.devicePixelRatio || 1, dprCap);
+  let w = Math.max(1, Math.floor(window.innerWidth));
+  let h = Math.max(1, Math.floor(window.innerHeight));
+  // 像素总量限制
+  const maxPix = IS_MOBILE ? 1.6e6 : 3.2e6;
+  if (w*h > maxPix){ const k = Math.sqrt(maxPix/(w*h)); w = Math.floor(w*k); h = Math.floor(h*k); }
+  VW = Math.floor(w*DPR); VH = Math.floor(h*DPR);
+  cv.width = VW; cv.height = VH;
+  cv.style.width = window.innerWidth + 'px';
+  cv.style.height = window.innerHeight + 'px';
+
+  uW = window.innerWidth; uH = window.innerHeight;
+  ui.width = Math.floor(uW*DPR); ui.height = Math.floor(uH*DPR);
+  ui.style.width = uW + 'px'; ui.style.height = uH + 'px';
+
+  portrait = uH > uW*1.02;
+  const W = VW, H = VH;
+  if (portrait){
+    cam.focal = W*1.45;
+    cam.cx = W*0.5;
+    cam.cy = H*0.800;
+  } else {
+    cam.focal = W*0.87;
+    cam.cx = W*0.298;
+    cam.cy = H*0.575;
+  }
+  cam.dist = 2.42;
+  cam.px = Math.min(W, H)/1080;
+
+  glowR.x = cam.cx/W;
+  glowR.y = cam.cy/H - 0.04;
+
+  FW = VW; FH = VH;
+  BW = Math.max(1, Math.floor(VW/2)); BH = Math.max(1, Math.floor(VH/2));
+  dropFBOs();
+  createTargets();
+  buildTextCache();
+}
+
+function createTargets(){
+  let s = makeFBO(FW, FH);
+  let b = makeFBO(BW, BH);
+  let a = makeFBO(BW, BH);
+  let c2 = makeFBO(BW, BH);
+  if (HDR && !(s.ok && b.ok && a.ok && c2.ok)){
+    // 半浮点不可用，退回 8bit 重建
+    HDR = false;
+    gl.deleteFramebuffer(s.fbo); gl.deleteFramebuffer(b.fbo);
+    gl.deleteFramebuffer(a.fbo); gl.deleteFramebuffer(c2.fbo);
+    s = makeFBO(FW, FH); b = makeFBO(BW, BH); a = makeFBO(BW, BH); c2 = makeFBO(BW, BH);
+  }
+  fboScene = s.fbo; texScene = s.tex;
+  fboBright = b.fbo; texBright = b.tex;
+  fboBlurA = a.fbo; texBlurA = a.tex;
+  fboBlurB = c2.fbo; texBlurB = c2.tex;
+}
+
+/* ============================================================
+   8. 渲染
+   ============================================================ */
+const FONT_EN = '"Dancing Script","Segoe Script","Brush Script MT","Lucida Calligraphy",cursive';
+const FONT_ZH = '"STXingkai","华文行楷","LXGW WenKai","KaiTi","楷体","STKaiti","Microsoft YaHei",serif';
+
+let t0 = performance.now(), tNow = 0, replayAt = 0;
+
+function camState(t){
+  const p = t/CFG.total;
+  const yaw = (-0.70 + 1.62*p) + 0.038*Math.sin(t*0.45) + yawOff;
+  const pitch = 0.255 + 0.036*Math.sin(t*0.38 + 0.4) + pitchOff;
+  const dist = cam.dist * zoomK;
+  return { yaw, pitch, dist,
+    yc: Math.cos(yaw), ys: Math.sin(yaw),
+    pc: Math.cos(pitch), ps: Math.sin(pitch),
+    focal: cam.focal, cx: cam.cx, cy: cam.cy };
+}
+
+function igniteOf(t){
+  const i0 = smoothstep(4.02, 4.62, t), i1 = smoothstep(4.14, 4.74, t);
+  return { i0, i1, avg:0.5*(i0+i1),
+    f0: 0.93 + 0.07*Math.sin(t*7.3) + 0.04*Math.sin(t*13.7 + 1.1),
+    f1: 0.93 + 0.07*Math.sin(t*6.8 + 2.2) + 0.04*Math.sin(t*14.9 + 0.4) };
+}
+
+function flames(t, ig){
+  const fx = [], fy = [], fz = [];
+  for (let c = 0; c < 2; c++){
+    const ign = c === 0 ? ig.i0 : ig.i1;
+    fx[c] = CANDLE_X[c] + (0.0045*Math.sin(t*4.2 + c*2.1) + 0.0022*Math.sin(t*8.9 + c*0.8))*ign;
+    fy[c] = FLAME_BASE_Y + 0.042*ign;
+    fz[c] = CANDLE_Z[c] + 0.0025*Math.cos(t*5.1 + c*1.7)*ign;
+  }
+  return { fx, fy, fz };
+}
+
+function projectJS(cs, x, y, z){
+  const x1 =  x*cs.yc + z*cs.ys;
+  const z1 = -x*cs.ys + z*cs.yc;
+  const ry =  y*cs.pc - z1*cs.ps;
+  const rz =  y*cs.ps + z1*cs.pc;
+  const dep = cs.dist - rz;
+  if (dep < 0.25) return null;
+  const sc = cs.focal/dep;
+  return { x: cs.cx + x1*sc, y: cs.cy - ry*sc, sc, dep, rz };
+}
+
+function render(t){
+  const ig = igniteOf(t);
+  const u = sat((t - 0.15)/4.20);
+  const fl = flames(t, ig);
+  const cs = camState(t);
+  const W = VW, H = VH;
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fboScene);
+  gl.viewport(0, 0, W, H);
+  gl.clearColor(0,0,0,1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE);
+
+  /* 星空 */
+  gl.useProgram(P_SKY);
+  gl.bindBuffer(gl.ARRAY_BUFFER, skyBuf);
+  attr(P_SKY, 'a_pos', 3, 11, 0);
+  attr(P_SKY, 'a_col', 4, 11, 3);
+  attr(P_SKY, 'a_aux', 4, 11, 7);
+  gl.uniform1f(U(P_SKY,'uTime'), t);
+  gl.uniform1f(U(P_SKY,'uPx'), cam.px);
+  gl.uniform1f(U(P_SKY,'uW'), W);
+  gl.uniform1f(U(P_SKY,'uH'), H);
+  gl.uniform1f(U(P_SKY,'uYawS'), cs.ys);
+  gl.uniform1f(U(P_SKY,'uYawC'), cs.yc);
+  gl.uniform1f(U(P_SKY,'uPitchS'), cs.ps);
+  gl.uniform1f(U(P_SKY,'uPitchC'), cs.pc);
+  gl.drawArrays(gl.POINTS, 0, N_STAR);
+
+  /* 蛋糕 */
+  gl.useProgram(P_CAKE);
+  gl.bindBuffer(gl.ARRAY_BUFFER, cakeBuf);
+  attr(P_CAKE, 'a_pos', 3, 18, 0);
+  attr(P_CAKE, 'a_start', 3, 18, 3);
+  attr(P_CAKE, 'a_nrm', 3, 18, 6);
+  attr(P_CAKE, 'a_prm', 4, 18, 9);
+  attr(P_CAKE, 'a_aux', 4, 18, 13);
+  attr(P_CAKE, 'a_part', 1, 18, 17);
+  gl.uniform1f(U(P_CAKE,'uTime'), t);
+  gl.uniform1f(U(P_CAKE,'uU'), u);
+  gl.uniform1f(U(P_CAKE,'uSwirl'), t*0.72);
+  gl.uniform1f(U(P_CAKE,'uPx'), cam.px);
+  gl.uniform1f(U(P_CAKE,'uW'), W);
+  gl.uniform1f(U(P_CAKE,'uH'), H);
+  gl.uniform1f(U(P_CAKE,'uFocal'), cs.focal);
+  gl.uniform1f(U(P_CAKE,'uDist'), cs.dist);
+  gl.uniform1f(U(P_CAKE,'uCx'), cs.cx);
+  gl.uniform1f(U(P_CAKE,'uCy'), cs.cy);
+  gl.uniform1f(U(P_CAKE,'uIgnAvg'), ig.avg);
+  gl.uniform2f(U(P_CAKE,'uYaw'), cs.yc, cs.ys);
+  gl.uniform2f(U(P_CAKE,'uPitch'), cs.pc, cs.ps);
+  gl.uniform2f(U(P_CAKE,'uIgn'), ig.i0, ig.i1);
+  gl.uniform2f(U(P_CAKE,'uFlk'), ig.f0, ig.f1);
+  gl.uniform3f(U(P_CAKE,'uFlame0'), fl.fx[0], fl.fy[0], fl.fz[0]);
+  gl.uniform3f(U(P_CAKE,'uFlame1'), fl.fx[1], fl.fy[1], fl.fz[1]);
+  gl.uniform3fv(U(P_CAKE,'uDeep'), DEEPGOLD);
+  gl.uniform3fv(U(P_CAKE,'uRich'), RICHGOLD);
+  gl.uniform3fv(U(P_CAKE,'uPale'), PALEGOLD);
+  gl.uniform3fv(U(P_CAKE,'uStar'), STARWHITE);
+  gl.uniform3fv(U(P_CAKE,'uWarm'), WARMWHITE);
+  gl.drawArrays(gl.POINTS, 0, N_CAKE);
+
+  /* 火焰 + 浮尘 */
+  gl.useProgram(P_WORLD);
+  gl.bindBuffer(gl.ARRAY_BUFFER, worldBuf);
+  attr(P_WORLD, 'a_a', 4, 8, 0);
+  attr(P_WORLD, 'a_b', 3, 8, 4);
+  attr(P_WORLD, 'a_kind', 1, 8, 7);
+  gl.uniform1f(U(P_WORLD,'uTime'), t);
+  gl.uniform1f(U(P_WORLD,'uU'), u);
+  gl.uniform1f(U(P_WORLD,'uPx'), cam.px);
+  gl.uniform1f(U(P_WORLD,'uW'), W);
+  gl.uniform1f(U(P_WORLD,'uH'), H);
+  gl.uniform1f(U(P_WORLD,'uFocal'), cs.focal);
+  gl.uniform1f(U(P_WORLD,'uDist'), cs.dist);
+  gl.uniform1f(U(P_WORLD,'uCx'), cs.cx);
+  gl.uniform1f(U(P_WORLD,'uCy'), cs.cy);
+  gl.uniform1f(U(P_WORLD,'uMoteGate'), smoothstep(0.5, 3.2, t));
+  gl.uniform2f(U(P_WORLD,'uYaw'), cs.yc, cs.ys);
+  gl.uniform2f(U(P_WORLD,'uPitch'), cs.pc, cs.ps);
+  gl.uniform2f(U(P_WORLD,'uIgn'), ig.i0, ig.i1);
+  gl.uniform2f(U(P_WORLD,'uFlk'), ig.f0, ig.f1);
+  gl.uniform3fv(U(P_WORLD,'uStar'), STARWHITE);
+  gl.uniform3fv(U(P_WORLD,'uPale'), PALEGOLD);
+  gl.drawArrays(gl.POINTS, 0, N_FLAME + N_MOTE);
+
+  /* 亮部 */
+  gl.disable(gl.BLEND);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fboBright);
+  gl.viewport(0, 0, BW, BH);
+  gl.useProgram(P_BRIGHT);
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  attr(P_BRIGHT, 'a_p', 2, 2, 0);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, texScene);
+  gl.uniform1i(U(P_BRIGHT,'uTex'), 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  /* 模糊（两轮乒乓，逐渐加宽） */
+  gl.useProgram(P_BLUR);
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  attr(P_BLUR, 'a_p', 2, 2, 0);
+  gl.uniform1i(U(P_BLUR,'uTex'), 0);
+  gl.activeTexture(gl.TEXTURE0);
+  blurPass(texBright, fboBlurA, 1.0, 0);
+  blurPass(texBlurA,  fboBlurB, 0, 1.0);
+  blurPass(texBlurB,  fboBlurA, 2.6, 0);
+  blurPass(texBlurA,  fboBlurB, 0, 2.6);
+
+  /* 合成 */
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, W, H);
+  gl.useProgram(P_COMP);
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  attr(P_COMP, 'a_p', 2, 2, 0);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, texScene);
+  gl.uniform1i(U(P_COMP,'uScene'), 0);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, texBlurB);
+  gl.uniform1i(U(P_COMP,'uBloom'), 1);
+  gl.uniform2f(U(P_COMP,'uGlow'), glowR.x, glowR.y);
+  gl.uniform1f(U(P_COMP,'uU'), u);
+  gl.uniform1f(U(P_COMP,'uIgnAvg'), ig.avg);
+  gl.uniform1f(U(P_COMP,'uAspect'), W/H);
+  gl.uniform3fv(U(P_COMP,'uNight'), NIGHT);
+  gl.uniform3fv(U(P_COMP,'uNeb'), NEBULA);
+  gl.uniform1f(U(P_COMP,'uBloomAmt'), 1.05);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.activeTexture(gl.TEXTURE0);
+
+  /* 2D 叠层 */
+  drawOverlay(t, ig, fl, cs);
+}
+
+/* ============================================================
+   9. 2D 文字叠层
+   ============================================================ */
+let textLayers = [];
+let dividerY = 0;
+const scratch = document.createElement('canvas');
+const sctx = scratch.getContext('2d');
+
+function fontOf(L, size){
+  const weight = L.en ? 'italic 600' : '600';
+  return weight + ' ' + size + 'px ' + (L.en ? FONT_EN : FONT_ZH);
+}
+function goldGrad(ctx, x0, y0, x1, y1, bright){
+  const g = ctx.createLinearGradient(x0, y0, x1, y1);
+  const k = bright || 1;
+  g.addColorStop(0.00, 'rgb(' + Math.round(255*k) + ',' + Math.round(214*k) + ',' + Math.round(112*k) + ')');
+  g.addColorStop(0.34, 'rgb(255,' + Math.round(232*k) + ',' + Math.round(158*k) + ')');
+  g.addColorStop(0.62, 'rgb(255,' + Math.round(206*k) + ',' + Math.round(96*k) + ')');
+  g.addColorStop(1.00, 'rgb(247,' + Math.round(180*k) + ',' + Math.round(64*k) + ')');
+  return g;
+}
+
+function buildTextCache(){
+  textLayers = [];
+  const W = uW, H = uH, m = Math.min(W, H);
+  const zoom = portrait ? 1.24 : 1.0;
+
+  LAYERS.forEach(function(L, idx){
+    /* 先按比例算字号，再按可用宽度收缩，保证不出屏 */
+    let size = L.hf*m*zoom;
+    let availW;
+    if (portrait) availW = W*0.90;
+    else if (L.align === 'right') availW = W*(L.xf - 0.545);
+    else availW = W*(0.958 - L.xf);
+    availW = Math.max(availW, W*0.12);
+    for (let it = 0; it < 4; it++){
+      uctx.font = fontOf(L, size);
+      const tw0 = uctx.measureText(L.text).width + size*0.62*1.15;
+      if (tw0 <= availW) break;
+      size *= availW/tw0;
+    }
+    const font = fontOf(L, size);
+    uctx.font = font;
+    const tw = uctx.measureText(L.text).width;
+    const pad = Math.round(size*0.62);
+    const cw = Math.ceil(tw + pad*2);
+    const ch = Math.ceil(size*1.95);
+    const c = document.createElement('canvas');
+    c.width = cw; c.height = ch;
+    const cx = c.getContext('2d');
+    cx.font = font;
+    cx.textBaseline = 'middle';
+    cx.textAlign = 'center';
+    cx.fillStyle = goldGrad(cx, 0, ch*0.22, 0, ch*0.80, 1);
+    cx.shadowColor = 'rgba(255,190,80,0.50)';
+    cx.shadowBlur = size*0.34;
+    cx.fillText(L.text, cw/2, ch/2);
+    cx.shadowBlur = size*0.13;
+    cx.shadowColor = 'rgba(255,240,200,0.9)';
+    cx.fillText(L.text, cw/2, ch/2);
+
+    // 位置
+    let x, y, align;
+    if (portrait){
+      x = W*0.5 - cw/2;
+      y = (PORT_YF[idx] || 0.3)*H - ch/2;
+      align = 'center';
+    } else {
+      x = L.xf*W;
+      y = L.yf*H - ch/2;
+      align = L.align;
+      if (align === 'right') x = L.xf*W - cw + pad*0.0;
+      else x = L.xf*W - pad*0.0;
+    }
+
+    // 字符级信息（中文逐字浮现）
+    const chars = [];
+    if (!L.en){
+      let acc = 0;
+      for (let i = 0; i < L.text.length; i++){
+        const c1 = L.text[i];
+        const w1 = cx.measureText(c1).width;
+        chars.push({ c: c1, x: cw/2 - tw/2 + acc + w1/2, w: w1 });
+        acc += w1;
+      }
+    }
+
+    // 闪点
+    const img = cx.getImageData(0,0,cw,ch).data;
+    const glints = [];
+    for (let k = 0; k < 120 && glints.length < 26; k++){
+      const gx = Math.floor(Math.random()*cw), gy = Math.floor(Math.random()*ch);
+      if (img[(gy*cw+gx)*4+3] > 90) glints.push({ x:gx, y:gy, ph:Math.random()*TAU, sp:2.2+Math.random()*3.4 });
+    }
+
+    textLayers.push({ L:L, cv:c, w:cw, h:ch, x:x, y:y, align:align,
+                      size:size, font:font, tw:tw, chars:chars, glints:glints, pad:pad });
+  });
+
+  dividerY = (portrait ? PORT_DIV : 0.352)*H;
+}
+
+function drawSweep(layer, prog, alpha){
+  const sw = layer.w, sh = layer.h;
+  if (scratch.width < sw || scratch.height < sh){ scratch.width = sw; scratch.height = sh; }
+  sctx.setTransform(1,0,0,1,0,0);
+  sctx.clearRect(0,0,sw,sh);
+  sctx.globalAlpha = alpha;
+  sctx.drawImage(layer.cv, 0, 0);
+  sctx.globalAlpha = 1;
+  const edge = (prog*1.30 - 0.02)*(sw + layer.pad*2.2) - layer.pad*1.1;
+  const g = sctx.createLinearGradient(edge - layer.size*1.6, 0, edge, 0);
+  g.addColorStop(0, 'rgba(255,255,255,1)');
+  g.addColorStop(1, 'rgba(255,255,255,0)');
+  sctx.globalCompositeOperation = 'destination-in';
+  sctx.fillStyle = g;
+  sctx.fillRect(0,0,sw,sh);
+  sctx.globalCompositeOperation = 'source-over';
+  uctx.drawImage(scratch, 0, 0, sw, sh, layer.x, layer.y, sw, sh);
+}
+
+function drawTextLayer(t){
+  for (let i = 0; i < textLayers.length; i++){
+    const T = textLayers[i], L = T.L;
+    if (t < L.t0) continue;
+    const p = sat((t - L.t0)/(L.t1 - L.t0));
+    const fadeIn = smoothstep(0, 0.06, p);
+    if (T.chars.length === 0){
+      drawSweep(T, p, 1);
+    } else {
+      const n = T.chars.length;
+      const per = 0.055;
+      const span = 1 - per*(n - 1);
+      const cxp = T.x + T.w/2, cyp = T.y + T.h/2;
+      uctx.font = T.font;
+      uctx.textBaseline = 'middle';
+      uctx.textAlign = 'center';
+      const g = goldGrad(uctx, 0, T.y + T.h*0.24, 0, T.y + T.h*0.80, 1);
+      uctx.fillStyle = g;
+      uctx.shadowColor = 'rgba(255,190,80,0.50)';
+      uctx.shadowBlur = T.size*0.38;
+      for (let k = 0; k < n; k++){
+        const q = sat((p - k*per)/Math.max(0.08, span));
+        if (q <= 0) continue;
+        const a = smoothstep(0, 0.32, q);
+        uctx.globalAlpha = a;
+        uctx.fillText(T.chars[k].c, T.x + T.chars[k].x, cyp + (1 - smoothstep(0, 0.4, q))*T.size*0.16);
+      }
+      uctx.globalAlpha = 1;
+      uctx.shadowBlur = 0;
+    }
+  }
+}
+
+function sparkJS(a){ let q = 0.5 + 0.5*Math.cos(a); q*=q; q*=q; return q*q; }
+
+function drawOverlay(t, ig, fl, cs){
+  uctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  uctx.clearRect(0, 0, uW, uH);
+  uctx.globalCompositeOperation = 'lighter';
+
+  /* —— 星点十字光 —— */
+  const skyFocal = uW*0.68;
+  for (let i = 0; i < 130*SCALE; i++){
+    const o = i*11;
+    const x = skyData[o+0], y = skyData[o+1], z = skyData[o+2];
+    const ph = skyData[o+7], spd = skyData[o+8], br = skyData[o+9], hero = skyData[o+10];
+    if (hero < 0.5) continue;
+    const x1 =  x*cs.yc + z*cs.ys;
+    const z1 = -x*cs.ys + z*cs.yc;
+    const ry =  y*cs.pc - z1*cs.ps;
+    const rz =  y*cs.ps + z1*cs.pc;
+    const d = 4.2 + rz;
+    const sc = skyFocal/d;
+    const sx = uW*0.5 + x1*sc, sy = uH*0.5 - ry*sc;
+    if (sx < -40 || sx > uW + 40 || sy < -40 || sy > uH + 40) continue;
+    const tw = 0.52 + 0.48*sparkJS(ph + t*spd);
+    if (tw < 0.66) continue;
+    const e = (tw - 0.66)/0.34;
+    const rr = (0.55 + 1.3*e)*1.9*(Math.min(uW,uH)/900);
+    const a = 0.42*e*br;
+    uctx.strokeStyle = 'rgba(196,224,255,' + a.toFixed(3) + ')';
+    uctx.lineWidth = 1.1;
+    uctx.beginPath();
+    uctx.moveTo(sx - rr*2.6, sy); uctx.lineTo(sx + rr*2.6, sy);
+    uctx.moveTo(sx, sy - rr*2.6); uctx.lineTo(sx, sy + rr*2.6);
+    uctx.stroke();
+    uctx.fillStyle = 'rgba(255,255,255,' + (a*1.5).toFixed(3) + ')';
+    uctx.beginPath(); uctx.arc(sx, sy, rr*0.55, 0, TAU); uctx.fill();
+  }
+
+  /* —— 标题下的星尘分隔线 —— */
+  const divA = smoothstep(5.35, 6.10, t)*0.9;
+  if (divA > 0.01){
+    const dotR = Math.max(0.55, Math.min(uW,uH)/1500);
+    if (portrait){
+      const x0 = uW*0.28, x1 = uW*0.72;
+      for (let i = 0; i < 160; i++){
+        const f = i/159;
+        const x = x0 + (x1-x0)*f;
+        const a = divA*0.34*bell((f-0.5)*3.1)*(0.6+0.4*Math.sin(t*3 + i*0.7));
+        if (a <= 0.004) continue;
+        uctx.fillStyle = 'rgba(255,214,140,' + a.toFixed(3) + ')';
+        uctx.beginPath(); uctx.arc(x, dividerY, dotR, 0, TAU); uctx.fill();
+      }
+    } else {
+      const x0 = uW*0.545, x1 = uW*0.930;
+      for (let i = 0; i < 340; i++){
+        const f = i/339;
+        const x = x0 + (x1-x0)*f;
+        const a = divA*0.30*bell((f-0.5)*2.6)*(0.55+0.45*Math.sin(t*2.6 + i*0.9));
+        if (a <= 0.004) continue;
+        uctx.fillStyle = 'rgba(255,214,140,' + a.toFixed(3) + ')';
+        uctx.beginPath(); uctx.arc(x, dividerY, dotR, 0, TAU); uctx.fill();
+      }
+    }
+  }
+
+  /* —— 文字 —— */
+  drawTextLayer(t);
+
+  /* —— 文字上的流动光点 —— */
+  for (let i = 0; i < textLayers.length; i++){
+    const T = textLayers[i], L = T.L;
+    if (t < L.t0 + (L.t1-L.t0)*0.7) continue;
+    for (let k = 0; k < T.glints.length; k++){
+      const gg = T.glints[k];
+      const tw = sparkJS(gg.ph + t*gg.sp);
+      if (tw < 0.45) continue;
+      const a = (tw-0.45)/0.55*0.85;
+      const r = T.size*0.045*(0.6+0.9*tw);
+      const x = T.x + gg.x, y = T.y + gg.y;
+      uctx.fillStyle = 'rgba(255,246,214,' + a.toFixed(3) + ')';
+      uctx.beginPath(); uctx.arc(x, y, r, 0, TAU); uctx.fill();
+      uctx.fillStyle = 'rgba(255,222,150,' + (a*0.35).toFixed(3) + ')';
+      uctx.beginPath(); uctx.arc(x, y, r*2.6, 0, TAU); uctx.fill();
+    }
+  }
+
+  /* —— 烛光光晕 —— */
+  for (let c = 0; c < 2; c++){
+    const ign = c === 0 ? ig.i0 : ig.i1;
+    const flk = c === 0 ? ig.f0 : ig.f1;
+    if (ign < 0.02) continue;
+    const pr = projectJS(cs, fl.fx[c], fl.fy[c], fl.fz[c]);
+    if (!pr) continue;
+    const px = pr.x / DPR, py = pr.y / DPR;
+    const base = Math.max(10, pr.sc*0.092/DPR);
+    const layers = [[3.9, [1.0,0.74,0.36], 0.16], [2.1, [1.0,0.52,0.14], 0.24], [0.95, [1.0,0.90,0.62], 0.44]];
+    for (let k = 0; k < 3; k++){
+      const rr = base*layers[k][0];
+      const col = layers[k][1];
+      const a = layers[k][2]*ign*flk;
+      const g = uctx.createRadialGradient(px, py, 0, px, py, rr);
+      g.addColorStop(0.00, 'rgba(' + Math.round(255*col[0]) + ',' + Math.round(255*col[1]) + ',' + Math.round(255*col[2]) + ',' + (a).toFixed(3) + ')');
+      g.addColorStop(0.35, 'rgba(' + Math.round(255*col[0]) + ',' + Math.round(255*col[1]*0.72) + ',' + Math.round(255*col[2]*0.4) + ',' + (a*0.42).toFixed(3) + ')');
+      g.addColorStop(1.00, 'rgba(' + Math.round(255*col[0]*0.7) + ',' + Math.round(255*col[1]*0.4) + ',' + Math.round(255*col[2]*0.16) + ',0)');
+      uctx.fillStyle = g;
+      uctx.beginPath(); uctx.arc(px, py, rr, 0, TAU); uctx.fill();
+    }
+  }
+
+  uctx.globalCompositeOperation = 'source-over';
+}
+
+/* ============================================================
+   10. 交互
+   ============================================================ */
+let dragging = false, lastX = 0, lastY = 0, startT = performance.now();
+let downX = 0, downY = 0, moved = 0, activeId = null;
+const hint = document.getElementById('hint');
+const TOUCH = (function(){
+  return ('ontouchstart' in window) || (navigator.maxTouchPoints || 0) > 0;
+})();
+hint.textContent = TOUCH ? '拖动旋转 · 双指缩放 · 双击重播'
+                         : '拖动旋转 · 滚轮缩放 · 双击重播';
+
+/* 双击（触屏）/ 双击（鼠标）都重播一次 */
+let lastTapT = 0, lastTapX = 0, lastTapY = 0;
+function replay(){
+  startT = performance.now();
+  hint.classList.remove('on');
+}
+function maybeDoubleTap(e){
+  const now = performance.now();
+  const dx = e.clientX - lastTapX, dy = e.clientY - lastTapY;
+  if (now - lastTapT < 330 && dx*dx + dy*dy < 34*34){
+    lastTapT = 0;
+    replay();
+    return;
+  }
+  lastTapT = now; lastTapX = e.clientX; lastTapY = e.clientY;
+}
+
+cv.addEventListener('pointerdown', function(e){
+  if (activeId !== null) return;          /* 双指缩放时只认第一根手指，避免视角乱跳 */
+  activeId = e.pointerId;
+  dragging = true; lastX = e.clientX; lastY = e.clientY;
+  downX = e.clientX; downY = e.clientY; moved = 0;
+  cv.classList.add('drag');
+  if (cv.setPointerCapture) cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener('pointermove', function(e){
+  if (!dragging || e.pointerId !== activeId) return;
+  moved += Math.abs(e.clientX - lastX) + Math.abs(e.clientY - lastY);
+  yawOff += (e.clientX - lastX)*0.0055;
+  pitchOff = Math.max(-0.32, Math.min(0.42, pitchOff + (e.clientY - lastY)*0.0032));
+  lastX = e.clientX; lastY = e.clientY;
+});
+function endDrag(e){
+  if (e && e.pointerId !== undefined && activeId !== null && e.pointerId !== activeId) return;
+  activeId = null;
+  dragging = false; cv.classList.remove('drag');
+  if (e && cv.releasePointerCapture && e.pointerId !== undefined){
+    try { cv.releasePointerCapture(e.pointerId); } catch(_){}
+  }
+  /* 没怎么挪动 = 一次轻触，交给双击检测（触屏和鼠标都适用） */
+  if (e && moved < 12) maybeDoubleTap(e);
+}
+cv.addEventListener('pointerup', endDrag);
+cv.addEventListener('pointercancel', endDrag);
+cv.addEventListener('wheel', function(e){
+  e.preventDefault();
+  zoomK = Math.max(0.72, Math.min(1.34, zoomK + e.deltaY*0.0006));
+}, {passive:false});
+
+let pinchD = 0;
+cv.addEventListener('touchstart', function(e){
+  if (e.touches.length === 2){
+    pinchD = Math.hypot(e.touches[0].clientX - e.touches[1].clientX,
+                        e.touches[0].clientY - e.touches[1].clientY);
+  }
+}, {passive:true});
+cv.addEventListener('touchmove', function(e){
+  if (e.touches.length === 2 && pinchD > 0){
+    const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX,
+                         e.touches[0].clientY - e.touches[1].clientY);
+    zoomK = Math.max(0.72, Math.min(1.34, zoomK*(d/pinchD)));
+    pinchD = d;
+  }
+}, {passive:true});
+
+window.addEventListener('keydown', function(e){
+  if (e.code === 'Space' || e.key === ' '){
+    e.preventDefault();
+    replay();
+  }
+});
+
+let rszT = 0;
+window.addEventListener('resize', function(){
+  clearTimeout(rszT);
+  rszT = setTimeout(resize, 120);
+});
+
+/* ============================================================
+   11. 主循环
+   ============================================================ */
+/* 帧率监测：连续掉帧就降一档分辨率（只降不升，避免来回抖） */
+let fpsT0 = 0, fpsN = 0, qIdx = 0;
+const Q_CAPS = [2, 1.6, 1.25, 1.0];
+function watchPerf(now){
+  if (qIdx >= Q_CAPS.length - 1) return;
+  if (!fpsT0){ fpsT0 = now; fpsN = 0; return; }
+  fpsN++;
+  const el = now - fpsT0;
+  if (el >= 2500){
+    if (fpsN*1000/el < 40){
+      qIdx++;
+      dprCap = Q_CAPS[qIdx];
+      resize();
+    }
+    fpsT0 = now; fpsN = 0;
+  }
+}
+
+function frame(now){
+  const t = (now - startT)/1000;
+  render(t);
+  watchPerf(now);
+  if (t > 13.0 && !hint.classList.contains('on')) hint.classList.add('on');
+  if (t > 19.0 && hint.classList.contains('on')) hint.classList.remove('on');
+  requestAnimationFrame(frame);
+}
+
+resize();
+if (document.fonts && document.fonts.ready){
+  document.fonts.ready.then(function(){ buildTextCache(); });
+}
+
+/* 调试：?t=9 定格在第 9 秒；?still=9 直接同步画一帧（截图用） */
+let STILL = null;
+(function(){
+  const q = new URLSearchParams(location.search);
+  if (q.has('t')){
+    const tv = parseFloat(q.get('t'));
+    if (!isNaN(tv)) startT = performance.now() - tv*1000;
+  }
+  if (q.has('still')){
+    const sv = parseFloat(q.get('still'));
+    if (!isNaN(sv)) STILL = sv;
+  }
+})();
+
+if (STILL !== null){
+  render(STILL);
+  requestAnimationFrame(function(){ render(STILL); });
+} else {
+  requestAnimationFrame(frame);
+}
+
+/*__DEBUG__*/
+window.addEventListener('error', function(e){
+  errBox.style.display = 'flex';
+  errBox.innerHTML = '出错了：' + e.message + '<br>第 ' + e.lineno + ' 行';
+});
+
+})();
+</script>
+</body>
+</html>
