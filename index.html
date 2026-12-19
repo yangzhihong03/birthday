@@ -96,6 +96,8 @@ const PORT_YF = [0.100, 0.222, 0.285, 0.348, 0.411, 0.497];
 const PORT_DIV = 0.170;
 /* 手机竖屏也按横版构图显示（左字右蛋糕），整体缩进 16:9 的画面带里，上下由夜空填满 */
 const WIDE_PORTRAIT = true;
+/* 手机竖屏：整页旋转 90° 铺满（手机不用横过来，画面侧着看） */
+const ROTATE_PORTRAIT = true;
 
 /* ============================================================
    2. WebGL 初始化
@@ -745,25 +747,51 @@ let glowR = { x:0, y:0 };
 let band = { on:false, y0:0, h:0 };
 let wideLayout = true;
 const DBG_TXT = location.search.indexOf('dbg=1') >= 0;
+let ROT = false;
 const ui = document.getElementById('ui');
 const uctx = ui.getContext('2d');
 let uW = 1, uH = 1;
 
 function resize(){
   DPR = Math.min(window.devicePixelRatio || 1, dprCap);
-  let w = Math.max(1, Math.floor(window.innerWidth));
-  let h = Math.max(1, Math.floor(window.innerHeight));
+  const pW = Math.max(1, Math.floor(window.innerWidth));
+  const pH = Math.max(1, Math.floor(window.innerHeight));
+  /* 竖着拿手机时，逻辑画布按"横版"来排，再把整页转 90° 铺满 */
+  ROT = ROTATE_PORTRAIT && (pH > pW*1.02);
+  let w = ROT ? pH : pW;
+  let h = ROT ? pW : pH;
   // 像素总量限制
   const maxPix = IS_MOBILE ? 1.6e6 : 3.2e6;
   if (w*h > maxPix){ const k = Math.sqrt(maxPix/(w*h)); w = Math.floor(w*k); h = Math.floor(h*k); }
   VW = Math.floor(w*DPR); VH = Math.floor(h*DPR);
   cv.width = VW; cv.height = VH;
-  cv.style.width = window.innerWidth + 'px';
-  cv.style.height = window.innerHeight + 'px';
+  cv.style.width = w + 'px';
+  cv.style.height = h + 'px';
 
-  uW = window.innerWidth; uH = window.innerHeight;
+  uW = w; uH = h;
   ui.width = Math.floor(uW*DPR); ui.height = Math.floor(uH*DPR);
   ui.style.width = uW + 'px'; ui.style.height = uH + 'px';
+
+  const tr = 'translateX(' + h + 'px) rotate(90deg)';
+  cv.style.transformOrigin = '0 0';
+  ui.style.transformOrigin = '0 0';
+  cv.style.transform = ROT ? tr : 'none';
+  ui.style.transform = ROT ? tr : 'none';
+  const hn = document.getElementById('hint');
+  if (hn){
+    if (ROT){
+      hn.style.transformOrigin = '0 0';
+      hn.style.left = '0px'; hn.style.right = 'auto';
+      hn.style.top = (uH - 46) + 'px'; hn.style.bottom = 'auto';
+      hn.style.width = uW + 'px'; hn.style.textAlign = 'center';
+      hn.style.transform = tr;
+    } else {
+      hn.style.transform = 'none';
+      hn.style.left = ''; hn.style.right = '';
+      hn.style.top = ''; hn.style.bottom = '';
+      hn.style.width = ''; hn.style.textAlign = '';
+    }
+  }
 
   portrait = uH > uW*1.02;
   wideLayout = !portrait || WIDE_PORTRAIT;
@@ -1317,9 +1345,12 @@ cv.addEventListener('pointerdown', function(e){
 });
 cv.addEventListener('pointermove', function(e){
   if (!dragging || e.pointerId !== activeId) return;
-  moved += Math.abs(e.clientX - lastX) + Math.abs(e.clientY - lastY);
-  yawOff += (e.clientX - lastX)*0.0055;
-  pitchOff = Math.max(-0.32, Math.min(0.42, pitchOff + (e.clientY - lastY)*0.0032));
+  let mx = e.clientX - lastX, my = e.clientY - lastY;
+  /* 整页转了 90°：把手指在屏幕上的位移换算回"横版"坐标再转视角 */
+  if (ROT){ const t = mx; mx = my; my = -t; }
+  moved += Math.abs(mx) + Math.abs(my);
+  yawOff += mx*0.0055;
+  pitchOff = Math.max(-0.32, Math.min(0.42, pitchOff + my*0.0032));
   lastX = e.clientX; lastY = e.clientY;
 });
 function endDrag(e){
